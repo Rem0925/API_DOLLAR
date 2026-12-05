@@ -9,6 +9,8 @@ const EXPO_PUSH_URL = "https://exp.host/--/api/v2/push/send";
 const EXPO_TOKEN_REGEX =
   /^(ExponentPushToken|ExpoPushToken)\[[A-Za-z0-9_-]{10,120}\]$/;
 const CARACAS_TZ = "America/Caracas";
+const UMBRAL_ALZA_PCT = 3;
+const BCV_API_FIELDS = new Set(["bcv", "euro"]);
 
 let evalMutex = Promise.resolve();
 
@@ -139,7 +141,7 @@ export const construirNotificacionAlza = (alzas = []) => {
     };
   }
 
-  const titulo = `Incremento en ${alzas.length} monedas (+10%)`;
+  const titulo = `Incremento en ${alzas.length} monedas (+${formatPctVE(UMBRAL_ALZA_PCT, 0)}%)`;
   const lineas = alzas
     .slice(0, 3)
     .map(
@@ -250,69 +252,108 @@ const ejecutarEvaluacionInterna = async (nuevoDoc, ultimaTasaPrevia = null) => {
       ? new Date(nuevoDoc.fechaValor)
       : null;
 
-    // 1. Nueva Tasa Próxima (BCV y Euro)
-    if (fechaValorDoc && fechaValorDoc > finHoy) {
-      const { isoKey } = getFechaCaracasInfo(fechaValorDoc);
-      const bcvNuevo = parseFloat(nuevoDoc.bcv);
-      const euroNuevo = parseFloat(nuevoDoc.euro);
+    // 1. Actualización BCV y Euro (tasa vigente o tasa próxima)
+    const bcvNuevo = parseFloat(nuevoDoc.bcv);
+    const euroNuevo = parseFloat(nuevoDoc.euro);
+    const esProxima = Boolean(fechaValorDoc && fechaValorDoc > finHoy);
+    const fechaRef = fechaValorDoc || nuevoDoc.fechaActualizacion || new Date();
+    const { isoKey } = getFechaCaracasInfo(fechaRef);
 
-      const cambioTasaProxima =
-        isoKey !== estado.ultimaFechaValorBcvNotificada ||
-        (Number.isFinite(bcvNuevo) && bcvNuevo !== estado.ultimoBcvNotificado) ||
-        (Number.isFinite(euroNuevo) &&
-          euroNuevo !== estado.ultimoEuroNotificado);
+    const tieneEstadoPrevio =
+      Number.isFinite(estado.ultimoBcvNotificado) ||
+      Number.isFinite(estado.ultimoEuroNotificado);
 
-      if (cambioTasaProxima && Number.isFinite(bcvNuevo) && bcvNuevo > 0) {
-        const tasaVigente = await Tasa.findOne({
+    let refAnterior = null;
+    if (!tieneEstadoPrevio) {
+      if (esProxima) {
+        refAnterior = await Tasa.findOne({
+          _id: { $ne: nuevoDoc._id },
           fechaValor: { $lte: finHoy },
         }).sort({ fechaValor: -1, fechaActualizacion: -1 });
-
-        const refAnterior = tasaVigente || ultimaTasaPrevia;
-        const anteriorBcv = parseFloat(refAnterior?.bcv) || 0;
-        const anteriorEuro = parseFloat(refAnterior?.euro) || 0;
-
-        const { titulo, cuerpo } = construirNotificacionTasaProxima({
-          fechaValor: fechaValorDoc,
-          nuevoBcv: bcvNuevo,
-          anteriorBcv,
-          nuevoEuro: euroNuevo,
-          anteriorEuro,
-        });
-
-        const datos = {
-          tipo: "tasa_proxima",
-          fechaValor: isoKey,
-          bcv: bcvNuevo,
-          euro: euroNuevo,
-        };
-
-        const notifDoc = await Notificacion.create({
-          tipo: "tasa_proxima",
-          titulo,
-          cuerpo,
-          datos,
-        });
-
-        estado.ultimaFechaValorBcvNotificada = isoKey;
-        estado.ultimoBcvNotificado = bcvNuevo;
-        estado.ultimoEuroNotificado = Number.isFinite(euroNuevo)
-          ? euroNuevo
-          : null;
-
-        pushesPendientes.push({
-          titulo,
-          cuerpo,
-          datos: { ...datos, id: String(notifDoc._id) },
-        });
       }
+      refAnterior = refAnterior || ultimaTasaPrevia;
     }
 
-    // 2. Alza >= 10% en cualquier moneda configurada en ConfigMoneda
+    const baseBcv = Number.isFinite(estado.ultimoBcvNotificado)
+      ? estado.ultimoBcvNotificado
+      : parseFloat(refAnterior?.bcv);
+    const baseEuro = Number.isFinite(estado.ultimoEuroNotificado)
+      ? estado.ultimoEuroNotificado
+      : parseFloat(refAnterior?.euro);
+
+    const cambioBcv =
+      Number.isFinite(bcvNuevo) &&
+      bcvNuevo > 0 &&
+      Number.isFinite(baseBcv) &&
+      bcvNuevo !== baseBcv;
+    const cambioEuro =
+      Number.isFinite(euroNuevo) &&
+      euroNuevo > 0 &&
+      Number.isFinite(baseEuro) &&
+      euroNuevo !== baseEuro;
+    const cambioFechaProxima =
+      esProxima &&
+      Boolean(estado.ultimaFechaValorBcvNotificada) &&
+      isoKey !== estado.ultimaFechaValorBcvNotificada;
+
+    if (
+      Number.isFinite(bcvNuevo) &&
+      bcvNuevo > 0 &&
+      (cambioBcv || cambioEuro || cambioFechaProxima)
+    ) {
+      const anteriorBcv = Number.isFinite(baseBcv) && baseBcv > 0 ? baseBcv : 0;
+      const anteriorEuro =
+        Number.isFinite(baseEuro) && baseEuro > 0 ? baseEuro : 0;
+
+      const { titulo, cuerpo } = construirNotificacionTasaProxima({
+        fechaValor: fechaRef,
+        nuevoBcv: bcvNuevo,
+        anteriorBcv,
+        nuevoEuro: euroNuevo,
+        anteriorEuro,
+      });
+
+      const datos = {
+        tipo: "tasa_proxima",
+        fechaValor: isoKey,
+        bcv: bcvNuevo,
+        euro: euroNuevo,
+        esProxima,
+      };
+
+      const notifDoc = await Notificacion.create({
+        tipo: "tasa_proxima",
+        titulo,
+        cuerpo,
+        datos,
+      });
+
+      estado.ultimaFechaValorBcvNotificada = isoKey;
+      estado.ultimoBcvNotificado = bcvNuevo;
+      estado.ultimoEuroNotificado = Number.isFinite(euroNuevo)
+        ? euroNuevo
+        : null;
+
+      pushesPendientes.push({
+        titulo,
+        cuerpo,
+        datos: { ...datos, id: String(notifDoc._id) },
+      });
+    } else if (!tieneEstadoPrevio && Number.isFinite(bcvNuevo) && bcvNuevo > 0) {
+      // Inicializa referencia sin notificar si no había tasa previa para comparar
+      estado.ultimaFechaValorBcvNotificada = isoKey;
+      estado.ultimoBcvNotificado = bcvNuevo;
+      estado.ultimoEuroNotificado = Number.isFinite(euroNuevo)
+        ? euroNuevo
+        : null;
+    }
+
+    // 2. Alza >= UMBRAL_ALZA_PCT% en las otras monedas configuradas en ConfigMoneda (excluye BCV/Euro)
     const monedas = await ConfigMoneda.find({}).lean();
     const alzas = [];
 
     for (const m of monedas) {
-      if (!m?.apiField) continue;
+      if (!m?.apiField || BCV_API_FIELDS.has(m.apiField)) continue;
       const val = parseFloat(nuevoDoc[m.apiField]);
       if (!Number.isFinite(val) || val <= 0) continue;
 
@@ -328,7 +369,7 @@ const ejecutarEvaluacionInterna = async (nuevoDoc, ultimaTasaPrevia = null) => {
       }
 
       const pct = ((val - ref) / ref) * 100;
-      if (pct >= 10) {
+      if (pct >= UMBRAL_ALZA_PCT) {
         alzas.push({
           id: m.id,
           title: m.title,
