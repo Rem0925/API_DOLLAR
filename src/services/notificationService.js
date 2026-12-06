@@ -141,7 +141,8 @@ export const construirNotificacionAlza = (alzas = []) => {
     };
   }
 
-  const titulo = `Incremento en ${alzas.length} monedas (+${formatPctVE(UMBRAL_ALZA_PCT, 0)}%)`;
+  const maxPct = Math.max(...alzas.map((a) => a.pct));
+  const titulo = `Incremento en ${alzas.length} monedas (hasta +${formatPct1Dec(maxPct)}%)`;
   const lineas = alzas
     .slice(0, 3)
     .map(
